@@ -74,8 +74,9 @@ class Bot:
         if self.mode is None:
             self.mode = "dev" if batch["t"] < DEV_CUTOFF_MS else "race"
         close = state.close(SYMBOL)
-        if close is not None:
-            self.closes.append(close)
+        # Keep closes aligned with seq (None on a gap bar) so the 5-minute
+        # return below always spans exactly five bars.
+        self.closes.append(close)
         self._reconcile_fills(batch)
         if self.mode == "dev":
             return self._dev_orders(state, seq)
@@ -142,7 +143,8 @@ class Bot:
                     "max_slippage_bps": MAX_SLIPPAGE_BPS,
                 })
         # Entries: one $100 leg per bar at most, on a sharp 5-minute dip.
-        if len(self.closes) >= 6 and state.cash >= LEG_NOTIONAL:
+        if len(self.closes) >= 6 and self.closes[-1] is not None and self.closes[-6] is not None \
+                and state.cash >= LEG_NOTIONAL:
             now = self.closes[-1]
             five_ago = self.closes[-6]
             ret_bps = (now - five_ago) * 10000 // five_ago
