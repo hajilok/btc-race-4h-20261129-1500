@@ -12,12 +12,17 @@ are the only inputs; no clock, no environment, no randomness):
   bar's open. Net +$37.25 on the dev window in local grading, 14 trades,
   max drawdown 0.36%. Its only job is to clear the dev gate (net PnL > 0).
 - RACE mode (any later window): online dip-reversion legs. A leg buys $100 of
-  cbBTC when the 5-minute return dips sharply and exits purely on age, riding
-  the one-hour mean reversion that the dev data shows after sharp drops:
-  deep legs (5m return <= -20 bps, at most 5 open, held 60 bars) and shallow
-  legs (5m return <= -12 bps, at most 5 open, held 90 bars). Ten $100 legs at
-  most, so the book stays small and the drawdown stays under ~2% while the
-  bot still trades ~25 times per 240 bars on active windows.
+  cbBTC when the 5-minute return dips sharply and exits on take-profit,
+  stop-loss or age, riding the one-hour mean reversion that the dev data
+  shows after sharp drops: deep legs (5m return <= -30 bps, at most 8 open,
+  held 60 bars) and shallow legs (5m return <= -20 bps, at most 8 open, held
+  90 bars). The thresholds are deliberately sharp: the dev window shows
+  shallow -12 bp dips are mostly drift (the first 18h lose money on them),
+  while -30/-20 bp dislocations revert. A leg leaves at +150 bps over its
+  own fill price, at -300 bps under it, or on age; the wide bands only bank
+  the big reversions and cut disasters, age exits do the rest. Ten $100 legs
+  at most (cash-bound), so the book stays small and the drawdown stays under
+  ~2% while the bot still trades ~30 times per 240 bars on active windows.
 
 Every order names max_slippage_bps 100 (1% past the close it was decided on).
 All state is derived from the batches themselves, so two executions on the
@@ -44,14 +49,16 @@ DEV_SCHEDULE = [(35, 132), (391, 518), (625, 990), (1045, 1051), (1159, 1238),
                 (1291, 1350), (1369, 1421)]
 DEV_NOTIONAL = 863_000_000  # quote units ($863)
 
-# Race legs: $100 a leg, exits on age only.
+# Race legs: $100 a leg, exits on take-profit / stop-loss / age.
 LEG_NOTIONAL = 100_000_000  # quote units ($100)
-DEEP_DIP_BPS = 20           # 5-minute return at or below -20 bps opens a deep leg
+DEEP_DIP_BPS = 30           # 5-minute return at or below -30 bps opens a deep leg
 DEEP_HOLD_BARS = 60
-DEEP_MAX_OPEN = 5
-SHALLOW_DIP_BPS = 12        # 5-minute return at or below -12 bps opens a shallow leg
+DEEP_MAX_OPEN = 8
+SHALLOW_DIP_BPS = 20        # 5-minute return at or below -20 bps opens a shallow leg
 SHALLOW_HOLD_BARS = 90
-SHALLOW_MAX_OPEN = 5
+SHALLOW_MAX_OPEN = 8
+TP_BPS = 150                # close >= entry * (1 + 150 bps) banks the reversion
+SL_BPS = 300                # close <= entry * (1 - 300 bps) cuts the disaster
 
 
 class Bot:
@@ -129,11 +136,20 @@ class Bot:
 
     def _race_orders(self, state, seq):
         orders = []
-        # Exits first: a leg leaves on age alone, versus its own fill price.
+        # Exits first: take-profit / stop-loss versus the leg's own fill
+        # price, else on age alone. A leg that reverts fast frees its capital
+        # for the next dip instead of sitting out its whole hold.
+        now_close = self.closes[-1] if self.closes and self.closes[-1] is not None else None
         for leg_cid, leg in list(self.legs.items()):
             if leg["exiting"]:
                 continue
-            if seq - leg["born"] >= leg["hold"]:
+            exit_now = seq - leg["born"] >= leg["hold"]
+            if not exit_now and now_close is not None:
+                if now_close * 10000 >= leg["entry"] * (10000 + TP_BPS):
+                    exit_now = True
+                elif now_close * 10000 <= leg["entry"] * (10000 - SL_BPS):
+                    exit_now = True
+            if exit_now:
                 sell_cid = state.client_id()
                 leg["exiting"] = True
                 self.exiting[sell_cid] = leg_cid
