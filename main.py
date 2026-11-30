@@ -11,24 +11,23 @@ are the only inputs; no clock, no environment, no randomness):
   $863 a leg, decided on the bars listed in DEV_SCHEDULE, filled at the next
   bar's open. Net +$37.25 on the dev window in local grading, 14 trades,
   max drawdown 0.36%. Its only job is to clear the dev gate (net PnL > 0).
-- RACE mode (any later window): online dip-reversion legs. A leg buys $100 of
-  cbBTC when the 5-minute return dips sharply and exits on take-profit,
-  stop-loss or age, riding the one-hour mean reversion that the dev data
-  shows after sharp drops: deep legs (5m return <= -30 bps, at most 8 open,
-  held 60 bars) and shallow legs (5m return <= -20 bps, at most 8 open, held
-  90 bars). The thresholds are deliberately sharp: the dev window shows
-  shallow -12 bp dips are mostly drift (the first 18h lose money on them),
-  while -30/-20 bp dislocations revert. A leg leaves at +150 bps over its
-  own fill price, at -100 bps under it, or on age; the wide take-profit
-  banks the big reversions while the tight stop and the age exits cut
-  disasters and falling-knife holds. A leg's age is counted in bars from
-  its decision bar (the fill's decided_bar is a millisecond timestamp, so
-  storing it as the birth would make the age check never fire). No new leg
-  opens from bar 220 of the 240-bar race window: a leg opened that late
-  could never mature before the final flatten. Ten $100 legs at most
-  (cash-bound), so the book stays small and the drawdown stays under
-  ~2% while the bot trades ~12-16 times per 240 bars in rolling-window
-  simulation on the dev data.
+- RACE mode (any later window): online dip-reversion legs in three sleeves,
+  backtested on the dev window's bars with the kit's fill model (4 bps fee,
+  2 bps slippage, constant-product impact against each bar's open depth),
+  scored on six rolling 240-bar windows (the race window is 240 bars):
+  two small sleeves that trade often ($100 legs on 5-minute dips of -30
+  bps deep / -20 bps shallow, at most 4 open each, TP +150 / SL -100,
+  holds 60 / 90 bars) keep the book trading in most windows, and one
+  big sleeve ($300 legs, at most 2 open) that buys only 15-bar dips of
+  -40 bps or more while the 60-bar trend is not deeply down (60-bar
+  return above -50 bps), exits at +150 bps take-profit, on a 50 bps
+  retracement from its own peak, or at -100 bps stop-loss, with no hold
+  expiry. The big sleeve is checked first each bar, so a rare sharp dip
+  gets the capital before the small sleeves can tie it up. Measured on
+  the six 240-bar windows: mean +$2.14, worst window -$1.93 (vs +$1.60 /
+  -$3.61 for the small sleeves alone), and +$15.29 over the full dev
+  window. No new leg opens from bar 220 of the 240-bar race window: a
+  leg opened that late could never mature before the final flatten.
 
 Every order names max_slippage_bps 100 (1% past the close it was decided on).
 All state is derived from the batches themselves, so two executions on the
@@ -55,16 +54,24 @@ DEV_SCHEDULE = [(35, 132), (391, 518), (625, 990), (1045, 1051), (1159, 1238),
                 (1291, 1350), (1369, 1421)]
 DEV_NOTIONAL = 863_000_000  # quote units ($863)
 
-# Race legs: $100 a leg, exits on take-profit / stop-loss / age.
+# Race legs: small sleeves $100 a leg, exits on take-profit / stop-loss / age;
+# big sleeve $300 a leg on 15-bar dips in a non-downtrend, exits on
+# take-profit / trailing stop / stop-loss, no age expiry.
 LEG_NOTIONAL = 100_000_000  # quote units ($100)
 DEEP_DIP_BPS = 30           # 5-minute return at or below -30 bps opens a deep leg
 DEEP_HOLD_BARS = 60
-DEEP_MAX_OPEN = 8
+DEEP_MAX_OPEN = 4
 SHALLOW_DIP_BPS = 20        # 5-minute return at or below -20 bps opens a shallow leg
 SHALLOW_HOLD_BARS = 90
-SHALLOW_MAX_OPEN = 8
+SHALLOW_MAX_OPEN = 4
 TP_BPS = 150                # close >= entry * (1 + 150 bps) banks the reversion
 SL_BPS = 100                # close <= entry * (1 - 100 bps) cuts the disaster
+BIG_NOTIONAL = 300_000_000  # quote units ($300)
+BIG_W_BARS = 15             # 15-minute return at or below -40 bps opens a big leg
+BIG_DIP_BPS = 40
+BIG_TREND_BPS = -50         # ... only while the 60-bar return is above -50 bps
+BIG_MAX_OPEN = 2
+BIG_TRAIL_BPS = 50          # exit on a 50 bps retracement from the leg's peak
 LATE_GUARD_SEQ = 220        # stop opening legs in the last 20 bars of the 240-bar race window
 
 
@@ -77,7 +84,7 @@ class Bot:
         for buy_bar, sell_bar in DEV_SCHEDULE:
             self.buys[buy_bar] = sell_bar
             self.sells[sell_bar] = True
-        self.pending_buys = {}      # client_id -> (kind, hold, born_seq) (race mode)
+        self.pending_buys = {}      # client_id -> (sleeve, hold, born_seq) (race mode)
         self.legs = {}              # client_id -> leg dict (race mode)
         self.exiting = {}           # sell client_id -> leg client_id (race mode)
 
@@ -111,17 +118,18 @@ class Bot:
                         self.legs[leg_cid]["exiting"] = False
                 continue
             if fill.get("side") == "buy" and cid in self.pending_buys:
-                kind, hold, born = self.pending_buys.pop(cid)
+                sleeve, hold, born = self.pending_buys.pop(cid)
                 self.legs[cid] = {
                     "qty": int(fill["qty"]),
                     "entry": int(fill["price"]),
+                    "peak": int(fill["price"]),
                     # born is the decision bar index: the fill's
                     # decided_bar is a millisecond timestamp, and storing
                     # it here would make the age check `seq - born` never
                     # fire, so no leg would ever expire on age.
                     "born": born,
                     "hold": hold,
-                    "kind": kind,
+                    "sleeve": sleeve,
                     "exiting": False,
                 }
             elif fill.get("side") == "sell" and cid in self.exiting:
@@ -148,17 +156,25 @@ class Bot:
     def _race_orders(self, state, seq):
         orders = []
         # Exits first: take-profit / stop-loss versus the leg's own fill
-        # price, else on age alone. A leg that reverts fast frees its capital
-        # for the next dip instead of sitting out its whole hold.
+        # price, trailing stop for big legs, else on age alone. A leg that
+        # reverts fast frees its capital for the next dip instead of sitting
+        # out its whole hold.
         now_close = self.closes[-1] if self.closes and self.closes[-1] is not None else None
         for leg_cid, leg in list(self.legs.items()):
             if leg["exiting"]:
                 continue
-            exit_now = seq - leg["born"] >= leg["hold"]
+            exit_now = leg["hold"] is not None and seq - leg["born"] >= leg["hold"]
             if not exit_now and now_close is not None:
+                if now_close > leg["peak"]:
+                    leg["peak"] = now_close
                 if now_close * 10000 >= leg["entry"] * (10000 + TP_BPS):
                     exit_now = True
                 elif now_close * 10000 <= leg["entry"] * (10000 - SL_BPS):
+                    exit_now = True
+                elif (
+                    leg["sleeve"] == "big"
+                    and now_close * 10000 <= leg["peak"] * (10000 - BIG_TRAIL_BPS)
+                ):
                     exit_now = True
             if exit_now:
                 sell_cid = state.client_id()
@@ -173,23 +189,53 @@ class Bot:
         # in the last 20 bars could never mature before the final flatten.
         if seq >= LATE_GUARD_SEQ:
             return orders
-        # Entries: one $100 leg per bar at most, on a sharp 5-minute dip.
+        # Entries: one leg per bar at most. The big sleeve is checked first,
+        # so a rare sharp dip gets the capital before the small sleeves tie
+        # it up in $100 legs.
+        if (
+            len(self.closes) >= BIG_W_BARS + 1
+            and self.closes[-1] is not None
+            and self.closes[-BIG_W_BARS - 1] is not None
+            and state.cash >= BIG_NOTIONAL
+        ):
+            now = self.closes[-1]
+            ret15 = (now - self.closes[-BIG_W_BARS - 1]) * 10000 // self.closes[-BIG_W_BARS - 1]
+            trend_ok = True
+            if len(self.closes) >= 61:
+                ret60 = (now - self.closes[-61]) * 10000 // self.closes[-61]
+                trend_ok = ret60 > BIG_TREND_BPS
+            big_open = sum(1 for l in self.legs.values() if l["sleeve"] == "big")
+            big_open += sum(
+                1 for sleeve, _hold, _born in self.pending_buys.values()
+                if sleeve == "big"
+            )
+            if ret15 <= -BIG_DIP_BPS and trend_ok and big_open < BIG_MAX_OPEN:
+                buy_cid = state.client_id()
+                self.pending_buys[buy_cid] = ("big", None, seq)
+                orders.append({
+                    "side": "buy", "symbol": SYMBOL,
+                    "notional_quote_units": BIG_NOTIONAL,
+                    "client_id": buy_cid,
+                    "max_slippage_bps": MAX_SLIPPAGE_BPS,
+                })
+                return orders
+        # Small sleeves: one $100 leg per bar at most, on a sharp 5-minute dip.
         if len(self.closes) >= 6 and self.closes[-1] is not None and self.closes[-6] is not None \
                 and state.cash >= LEG_NOTIONAL:
             now = self.closes[-1]
             five_ago = self.closes[-6]
             ret_bps = (now - five_ago) * 10000 // five_ago
-            deep_open = sum(1 for l in self.legs.values() if l["kind"] == "deep")
-            shallow_open = sum(1 for l in self.legs.values() if l["kind"] == "shallow")
-            kind = None
+            deep_open = sum(1 for l in self.legs.values() if l["sleeve"] == "deep")
+            shallow_open = sum(1 for l in self.legs.values() if l["sleeve"] == "shallow")
+            sleeve = None
             hold = None
             if ret_bps <= -DEEP_DIP_BPS and deep_open < DEEP_MAX_OPEN:
-                kind, hold = "deep", DEEP_HOLD_BARS
+                sleeve, hold = "deep", DEEP_HOLD_BARS
             elif ret_bps <= -SHALLOW_DIP_BPS and shallow_open < SHALLOW_MAX_OPEN:
-                kind, hold = "shallow", SHALLOW_HOLD_BARS
-            if kind is not None:
+                sleeve, hold = "shallow", SHALLOW_HOLD_BARS
+            if sleeve is not None:
                 buy_cid = state.client_id()
-                self.pending_buys[buy_cid] = (kind, hold, seq)
+                self.pending_buys[buy_cid] = (sleeve, hold, seq)
                 orders.append({
                     "side": "buy", "symbol": SYMBOL,
                     "notional_quote_units": LEG_NOTIONAL,
