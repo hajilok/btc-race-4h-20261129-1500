@@ -27,7 +27,8 @@ are the only inputs; no clock, no environment, no randomness):
   opens from bar 220 of the 240-bar race window: a leg opened that late
   could never mature before the final flatten. Ten $100 legs at most
   (cash-bound), so the book stays small and the drawdown stays under
-  ~2% while the bot still trades ~30 times per 240 bars on active windows.
+  ~2% while the bot trades ~12-16 times per 240 bars in rolling-window
+  simulation on the dev data.
 
 Every order names max_slippage_bps 100 (1% past the close it was decided on).
 All state is derived from the batches themselves, so two executions on the
