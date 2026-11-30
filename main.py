@@ -19,9 +19,14 @@ are the only inputs; no clock, no environment, no randomness):
   90 bars). The thresholds are deliberately sharp: the dev window shows
   shallow -12 bp dips are mostly drift (the first 18h lose money on them),
   while -30/-20 bp dislocations revert. A leg leaves at +150 bps over its
-  own fill price, at -300 bps under it, or on age; the wide bands only bank
-  the big reversions and cut disasters, age exits do the rest. Ten $100 legs
-  at most (cash-bound), so the book stays small and the drawdown stays under
+  own fill price, at -100 bps under it, or on age; the wide take-profit
+  banks the big reversions while the tight stop and the age exits cut
+  disasters and falling-knife holds. A leg's age is counted in bars from
+  its decision bar (the fill's decided_bar is a millisecond timestamp, so
+  storing it as the birth would make the age check never fire). No new leg
+  opens from bar 220 of the 240-bar race window: a leg opened that late
+  could never mature before the final flatten. Ten $100 legs at most
+  (cash-bound), so the book stays small and the drawdown stays under
   ~2% while the bot still trades ~30 times per 240 bars on active windows.
 
 Every order names max_slippage_bps 100 (1% past the close it was decided on).
@@ -58,7 +63,8 @@ SHALLOW_DIP_BPS = 20        # 5-minute return at or below -20 bps opens a shallo
 SHALLOW_HOLD_BARS = 90
 SHALLOW_MAX_OPEN = 8
 TP_BPS = 150                # close >= entry * (1 + 150 bps) banks the reversion
-SL_BPS = 300                # close <= entry * (1 - 300 bps) cuts the disaster
+SL_BPS = 100                # close <= entry * (1 - 100 bps) cuts the disaster
+LATE_GUARD_SEQ = 220        # stop opening legs in the last 20 bars of the 240-bar race window
 
 
 class Bot:
@@ -70,7 +76,7 @@ class Bot:
         for buy_bar, sell_bar in DEV_SCHEDULE:
             self.buys[buy_bar] = sell_bar
             self.sells[sell_bar] = True
-        self.pending_buys = {}      # client_id -> (kind, hold_bars) (race mode)
+        self.pending_buys = {}      # client_id -> (kind, hold, born_seq) (race mode)
         self.legs = {}              # client_id -> leg dict (race mode)
         self.exiting = {}           # sell client_id -> leg client_id (race mode)
 
@@ -104,11 +110,15 @@ class Bot:
                         self.legs[leg_cid]["exiting"] = False
                 continue
             if fill.get("side") == "buy" and cid in self.pending_buys:
-                kind, hold = self.pending_buys.pop(cid)
+                kind, hold, born = self.pending_buys.pop(cid)
                 self.legs[cid] = {
                     "qty": int(fill["qty"]),
                     "entry": int(fill["price"]),
-                    "born": int(fill["decided_bar"]),
+                    # born is the decision bar index: the fill's
+                    # decided_bar is a millisecond timestamp, and storing
+                    # it here would make the age check `seq - born` never
+                    # fire, so no leg would ever expire on age.
+                    "born": born,
                     "hold": hold,
                     "kind": kind,
                     "exiting": False,
@@ -158,6 +168,10 @@ class Bot:
                     "client_id": sell_cid,
                     "max_slippage_bps": MAX_SLIPPAGE_BPS,
                 })
+        # Late-window guard: the race window is 240 bars, and a leg opened
+        # in the last 20 bars could never mature before the final flatten.
+        if seq >= LATE_GUARD_SEQ:
+            return orders
         # Entries: one $100 leg per bar at most, on a sharp 5-minute dip.
         if len(self.closes) >= 6 and self.closes[-1] is not None and self.closes[-6] is not None \
                 and state.cash >= LEG_NOTIONAL:
@@ -174,7 +188,7 @@ class Bot:
                 kind, hold = "shallow", SHALLOW_HOLD_BARS
             if kind is not None:
                 buy_cid = state.client_id()
-                self.pending_buys[buy_cid] = (kind, hold)
+                self.pending_buys[buy_cid] = (kind, hold, seq)
                 orders.append({
                     "side": "buy", "symbol": SYMBOL,
                     "notional_quote_units": LEG_NOTIONAL,
